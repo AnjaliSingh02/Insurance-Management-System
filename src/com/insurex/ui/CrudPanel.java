@@ -1,15 +1,21 @@
 package com.insurex.ui;
 
+import com.insurex.service.ActivityLogger;
+import com.insurex.service.CsvService;
+
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JComponent;
+import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTable;
 import javax.swing.JTextField;
 import javax.swing.ListSelectionModel;
+import javax.swing.SwingWorker;
 import javax.swing.border.EmptyBorder;
+import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.table.DefaultTableModel;
 import java.awt.BorderLayout;
 import java.awt.Color;
@@ -19,19 +25,24 @@ import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.GridLayout;
 import java.awt.Insets;
+import java.io.File;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.function.Consumer;
 
 /**
- * Base class for the Customers, Policies and Claims screens.
+ * Generic abstract base class for Customers, Policies and Claims screens.
  *
- * It builds the common layout (search bar, table on the left, form + buttons on
- * the right) and wires the CRUD buttons. Each subclass only supplies the form
- * fields and the code that talks to its DAO.
+ * Implements the Template Method pattern, executes database and CSV I/O
+ * off the Event Dispatch Thread using SwingWorker, and stages tabular CSV
+ * export data using a 2D String[][] matrix.
  */
-public abstract class CrudPanel extends JPanel implements Refreshable {
+public abstract class CrudPanel<D> extends JPanel implements Refreshable {
 
-    /** Something that touches the database and may fail. */
-    private interface DbAction {
+    /** Database operation executed inside a background SwingWorker. */
+    protected interface DbAction {
         void run() throws SQLException;
     }
 
@@ -44,20 +55,23 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
     private final JPanel form = new JPanel(new GridBagLayout());
     private final JLabel message = new JLabel(" ");
     private int formRow = 0;
+    private volatile SwingWorker<?, ?> lastWorker;
 
     protected CrudPanel(String title, String[] columns) {
         setLayout(new BorderLayout(12, 12));
         setBorder(new EmptyBorder(16, 16, 16, 16));
         setBackground(Ui.BG);
 
-        // ---- top bar: title + search ----
+        // ---- top bar: title + search + CSV actions ----
         JLabel heading = new JLabel(title);
         heading.setFont(Ui.TITLE);
         heading.setForeground(Ui.PRIMARY);
 
         JButton searchBtn = Ui.button("Search", Ui.ACCENT);
         JButton showAllBtn = Ui.button("Show All", Ui.GREY);
-        searchField.setPreferredSize(new Dimension(230, 32));
+        JButton exportBtn = Ui.button("Export CSV", Ui.PRIMARY);
+        JButton importBtn = Ui.button("Import CSV", new Color(0x16A085));
+        searchField.setPreferredSize(new Dimension(200, 32));
         searchField.setToolTipText("Type a keyword and press Enter");
 
         JPanel searchBox = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
@@ -65,6 +79,8 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
         searchBox.add(searchField);
         searchBox.add(searchBtn);
         searchBox.add(showAllBtn);
+        searchBox.add(exportBtn);
+        searchBox.add(importBtn);
 
         JPanel top = new JPanel(new BorderLayout());
         top.setOpaque(false);
@@ -88,11 +104,16 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
         Ui.styleTable(table);
         table.setAutoCreateRowSorter(true);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        table.getColumnModel().getColumn(0).setMaxWidth(60);   // narrow ID column
+        table.getColumnModel().getColumn(0).setMaxWidth(60);
         table.getSelectionModel().addListSelectionListener(e -> {
-            if (!e.getValueIsAdjusting() && table.getSelectedRow() >= 0) {
-                selectedIndex = table.convertRowIndexToModel(table.getSelectedRow());
-                fillForm(selectedIndex);
+            if (!e.getValueIsAdjusting()) {
+                int viewRow = table.getSelectedRow();
+                if (viewRow >= 0) {
+                    selectedIndex = table.convertRowIndexToModel(viewRow);
+                    fillForm(selectedIndex);
+                } else {
+                    selectedIndex = -1;
+                }
             }
         });
 
@@ -100,27 +121,35 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
         scroll.setBorder(BorderFactory.createLineBorder(new Color(0xD5DCE6)));
         add(scroll, BorderLayout.CENTER);
 
-        // ---- search actions ----
-        searchBtn.addActionListener(e -> run(() -> loadRows(searchField.getText())));
-        searchField.addActionListener(e -> run(() -> loadRows(searchField.getText())));
+        // ---- search & CSV actions ----
+        searchBtn.addActionListener(e -> reloadAsync(searchField.getText(), null));
+        searchField.addActionListener(e -> reloadAsync(searchField.getText(), null));
         showAllBtn.addActionListener(e -> {
             searchField.setText("");
-            run(() -> loadRows(""));
+            reloadAsync("", null);
         });
+        exportBtn.addActionListener(e -> exportCsvFlow());
+        importBtn.addActionListener(e -> importCsvFlow());
     }
 
     // ------------------------------------------------------------------
-    // Methods the subclasses implement
+    // Template methods implemented by subclasses
     // ------------------------------------------------------------------
 
-    /** Loads rows matching the keyword into the table (and the subclass' own list). */
-    protected abstract void loadRows(String keyword) throws SQLException;
+    /** Queries the database off the EDT and returns an immutable snapshot for applyData(). */
+    protected abstract D fetchData(String keyword) throws SQLException;
 
-    protected abstract void onAdd() throws SQLException;
+    /** Applies fetched data to Swing components on the EDT. */
+    protected abstract void applyData(D data);
 
-    protected abstract void onUpdate() throws SQLException;
+    /** Validates form inputs on EDT and returns the DB write action to run off EDT. */
+    protected abstract DbAction prepareAdd();
 
-    protected abstract void onDelete() throws SQLException;
+    /** Validates form inputs on EDT and returns the DB update action to run off EDT. */
+    protected abstract DbAction prepareUpdate();
+
+    /** Returns the DB delete action for the selected row to run off EDT. */
+    protected abstract DbAction prepareDelete();
 
     /** Copies the selected table row into the form fields. */
     protected abstract void fillForm(int modelRow);
@@ -128,15 +157,22 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
     /** Empties the form fields. */
     protected abstract void clearFields();
 
-    /** Optional: reload drop-down lists (e.g. customers) before the table is reloaded. */
-    protected void reloadLookups() throws SQLException {
-    }
+    /** Column headers for CSV export. */
+    protected abstract String[] csvHeaders();
+
+    /** Stages current rows into a 2D String[][] matrix for CSV export. */
+    protected abstract String[][] rowsToMatrix();
+
+    /** Validates and inserts parsed CSV rows into H2 inside a background SwingWorker. */
+    protected abstract int importCsvRows(List<String[]> parsedRows) throws SQLException;
+
+    /** Suggested filename for JFileChooser CSV export. */
+    protected abstract String defaultCsvFileName();
 
     // ------------------------------------------------------------------
-    // Helpers for the subclasses
+    // Helpers for subclasses
     // ------------------------------------------------------------------
 
-    /** Adds "label: field" to the form on the right. */
     protected void addFormRow(String label, JComponent field) {
         GridBagConstraints c = new GridBagConstraints();
         c.gridy = formRow++;
@@ -153,14 +189,12 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
         form.add(field, c);
     }
 
-    /** Throws if the user has not clicked a table row yet. */
     protected void requireSelection() {
         if (selectedIndex < 0) {
             throw new IllegalArgumentException("Select a row from the table first.");
         }
     }
 
-    /** Must be called at the end of every subclass constructor. */
     protected void finishLayout() {
         JButton addBtn = Ui.button("Add", Ui.SUCCESS);
         JButton updateBtn = Ui.button("Update", Ui.ACCENT);
@@ -195,7 +229,6 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
         card.add(formTitle, BorderLayout.NORTH);
         card.add(form, BorderLayout.CENTER);
         card.add(south, BorderLayout.SOUTH);
-        // fixed width, natural height (so every field and button is visible)
         card.setPreferredSize(new Dimension(360, card.getPreferredSize().height));
 
         JPanel east = new JPanel(new BorderLayout());
@@ -203,36 +236,153 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
         east.add(card, BorderLayout.NORTH);
         add(east, BorderLayout.EAST);
 
-        addBtn.addActionListener(e -> run(() -> {
-            onAdd();
-            afterChange("Record added successfully.");
-        }));
-        updateBtn.addActionListener(e -> run(() -> {
+        addBtn.addActionListener(e -> executeMutation(() -> prepareAdd(), "Record added successfully."));
+        updateBtn.addActionListener(e -> executeMutation(() -> {
             requireSelection();
-            onUpdate();
-            afterChange("Record updated successfully.");
-        }));
-        deleteBtn.addActionListener(e -> run(() -> {
-            requireSelection();
-            if (Ui.confirm(this, "Delete the selected record?\nRelated records will be deleted as well.")) {
-                onDelete();
-                afterChange("Record deleted.");
+            return prepareUpdate();
+        }, "Record updated successfully."));
+        deleteBtn.addActionListener(e -> {
+            try {
+                requireSelection();
+                if (Ui.confirm(this, "Delete the selected record?\nRelated records will be deleted as well.")) {
+                    DbAction action = prepareDelete();
+                    runMutationWorker(action, "Record deleted.");
+                }
+            } catch (IllegalArgumentException ex) {
+                Ui.error(this, ex.getMessage());
             }
-        }));
+        });
         clearBtn.addActionListener(e -> clearAll());
 
         refresh();
     }
 
     // ------------------------------------------------------------------
-    // Internal
+    // Background execution (SwingWorker) & CSV flows
     // ------------------------------------------------------------------
 
-    private void afterChange(String text) throws SQLException {
-        clearAll();
-        reloadLookups();
-        loadRows(searchField.getText());
-        message.setText(text);
+    private void executeMutation(Callable<DbAction> preparer, String successText) {
+        try {
+            DbAction action = preparer.call();
+            runMutationWorker(action, successText);
+        } catch (IllegalArgumentException ex) {
+            Ui.error(this, ex.getMessage());
+        } catch (Exception ex) {
+            Ui.error(this, ex.getMessage());
+        }
+    }
+
+    private void runMutationWorker(DbAction action, String successText) {
+        String keyword = searchField.getText();
+        message.setText("Saving...");
+        runWorker(() -> {
+            action.run();
+            return fetchData(keyword);
+        }, data -> {
+            clearAll();
+            applyData(data);
+            message.setText(successText);
+        });
+    }
+
+    private void reloadAsync(String keyword, String statusMessage) {
+        selectedIndex = -1;
+        table.clearSelection();
+        runWorker(() -> fetchData(keyword), data -> {
+            selectedIndex = -1;
+            table.clearSelection();
+            applyData(data);
+            if (statusMessage != null) {
+                message.setText(statusMessage);
+            }
+        });
+    }
+
+    private void exportCsvFlow() {
+        JFileChooser chooser = csvChooser(defaultCsvFileName());
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        File file = ensureCsvExtension(chooser.getSelectedFile());
+        String[] headers = csvHeaders();
+        String[][] matrix = rowsToMatrix();
+        message.setText("Exporting CSV...");
+
+        runWorker(() -> {
+            int count = CsvService.exportCsv(file, headers, matrix);
+            ActivityLogger.getInstance().log("CSV_EXPORT", count + " rows -> " + file.getName());
+            return count;
+        }, count -> message.setText("Exported " + count + " row(s) to " + file.getName()));
+    }
+
+    private void importCsvFlow() {
+        JFileChooser chooser = csvChooser(defaultCsvFileName());
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        File file = chooser.getSelectedFile();
+        String keyword = searchField.getText();
+        message.setText("Importing CSV...");
+
+        runWorker(() -> {
+            List<String[]> parsed = CsvService.readCsv(file);
+            int imported = importCsvRows(parsed);
+            ActivityLogger.getInstance().log("CSV_IMPORT", imported + " rows <- " + file.getName());
+            D refreshed = fetchData(keyword);
+            return new ImportResult<>(imported, refreshed);
+        }, result -> {
+            clearAll();
+            applyData(result.data());
+            message.setText("Imported " + result.count() + " row(s) from " + file.getName());
+        });
+    }
+
+    private record ImportResult<D>(int count, D data) {
+    }
+
+    private JFileChooser csvChooser(String defaultName) {
+        File dir = new File("data");
+        JFileChooser chooser = new JFileChooser(dir.exists() ? dir : new File("."));
+        chooser.setFileFilter(new FileNameExtensionFilter("CSV Files (*.csv)", "csv"));
+        chooser.setSelectedFile(new File(dir.exists() ? dir : new File("."), defaultName));
+        return chooser;
+    }
+
+    private static File ensureCsvExtension(File file) {
+        return file.getName().toLowerCase().endsWith(".csv")
+                ? file
+                : new File(file.getParentFile(), file.getName() + ".csv");
+    }
+
+    private <R> void runWorker(Callable<R> backgroundTask, Consumer<R> onSuccess) {
+        SwingWorker<R, Void> worker = new SwingWorker<>() {
+            @Override
+            protected R doInBackground() throws Exception {
+                return backgroundTask.call();
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    R result = get();
+                    onSuccess.accept(result);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    message.setText(" ");
+                    if (cause instanceof IllegalArgumentException) {
+                        Ui.error(CrudPanel.this, cause.getMessage());
+                    } else if (cause instanceof SQLException) {
+                        Ui.error(CrudPanel.this, "Database error: " + cause.getMessage());
+                    } else {
+                        Ui.error(CrudPanel.this, "Operation failed: " + cause.getMessage());
+                    }
+                }
+            }
+        };
+        lastWorker = worker;
+        worker.execute();
     }
 
     private void clearAll() {
@@ -242,23 +392,17 @@ public abstract class CrudPanel extends JPanel implements Refreshable {
         message.setText(" ");
     }
 
-    /** Reloads drop-downs and table. Called on start-up and whenever the tab is opened. */
+    /** Reloads drop-downs and table off the EDT. */
     @Override
     public void refresh() {
-        run(() -> {
-            reloadLookups();
-            loadRows(searchField.getText());
-        });
+        reloadAsync(searchField.getText(), null);
     }
 
-    /** Runs an action and turns validation / database errors into friendly dialogs. */
-    private void run(DbAction action) {
-        try {
-            action.run();
-        } catch (IllegalArgumentException ex) {
-            Ui.error(this, ex.getMessage());
-        } catch (SQLException ex) {
-            Ui.error(this, "Database error: " + ex.getMessage());
+    /** Blocks until the latest SwingWorker finishes (used by tests). */
+    public void awaitWorker() throws Exception {
+        SwingWorker<?, ?> w = lastWorker;
+        if (w != null && !w.isDone()) {
+            w.get();
         }
     }
 }

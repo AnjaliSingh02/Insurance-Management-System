@@ -106,7 +106,7 @@ public final class Ui {
             }
         });
 
-        table.setDefaultRenderer(Object.class, new DefaultTableCellRenderer() {
+        DefaultTableCellRenderer cellRenderer = new DefaultTableCellRenderer() {
             @Override
             public Component getTableCellRendererComponent(JTable t, Object v, boolean sel,
                                                            boolean focus, int row, int col) {
@@ -132,7 +132,11 @@ public final class Ui {
                 }
                 return this;
             }
-        });
+        };
+        table.setDefaultRenderer(Object.class, cellRenderer);
+        table.setDefaultRenderer(Number.class, cellRenderer);
+        table.setDefaultRenderer(Double.class, cellRenderer);
+        table.setDefaultRenderer(Float.class, cellRenderer);
     }
 
     public static void error(Component parent, String message) {
@@ -159,7 +163,8 @@ public final class Ui {
             setOpaque(false);
             setRolloverEnabled(true);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            setPreferredSize(new Dimension(100, 34));
+            int width = Math.max(100, getFontMetrics(BOLD).stringWidth(text) + 28);
+            setPreferredSize(new Dimension(width, 34));
         }
 
         @Override

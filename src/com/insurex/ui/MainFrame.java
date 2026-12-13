@@ -1,5 +1,7 @@
 package com.insurex.ui;
 
+import com.insurex.service.ActivityLogger;
+
 import javax.swing.BorderFactory;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -8,18 +10,32 @@ import javax.swing.JTabbedPane;
 import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Dimension;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 
 /** The main window: a header bar and one tab per screen. */
 public class MainFrame extends JFrame {
 
     public MainFrame() {
         super("InsureX - Insurance Management System");
-        setDefaultCloseOperation(EXIT_ON_CLOSE);
+        setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
         setSize(1240, 740);
         setMinimumSize(new Dimension(1050, 620));
         setLocationRelativeTo(null);
         getContentPane().setBackground(Ui.BG);
         setLayout(new BorderLayout());
+
+        ActivityLogger.getInstance().start();
+        ActivityLogger.getInstance().log("APP_START", "InsureX main window opened");
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                ActivityLogger.getInstance().log("APP_EXIT", "InsureX closing");
+                ActivityLogger.getInstance().shutdown();
+                dispose();
+                System.exit(0);
+            }
+        });
 
         // header
         JLabel name = new JLabel("InsureX");

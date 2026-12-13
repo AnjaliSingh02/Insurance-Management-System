@@ -38,6 +38,10 @@ public class InfoPanel extends JPanel {
                   on Active policies; end date must be after start date; phone must be 10 digits;
                   deleting a customer also deletes their policies and claims (ON DELETE CASCADE).</li>
               <li><b>Table features</b> - click a column header to sort, click a row to edit it, search by keyword.</li>
+              <li><b>CSV Import/Export &amp; Backup</b> - export/import CSV files via character streams &amp;
+                  <code>StreamTokenizer</code>, and back up the H2 database via binary byte streams.</li>
+              <li><b>Concurrency</b> - database &amp; file operations run off the EDT via <code>SwingWorker</code>,
+                  while a producer-consumer <code>ActivityLogger</code> thread writes audit logs asynchronously.</li>
             </ul>
 
             <h2 style='color:#1F4E79;'>Design (architecture)</h2>
@@ -45,7 +49,8 @@ public class InfoPanel extends JPanel {
               <li><b>model</b> - Customer, Policy, Claim (plain Java records).</li>
               <li><b>dao</b> - CustomerDao, PolicyDao, ClaimDao: every SQL statement (PreparedStatement) lives here.</li>
               <li><b>db</b> - Database: JDBC connection, table creation and sample data.</li>
-              <li><b>ui</b> - Swing screens. CrudPanel is a reusable base class for the three CRUD screens.</li>
+              <li><b>service</b> - CsvService, BackupService, ActivityLogger (file I/O streams and multithreading).</li>
+              <li><b>ui</b> - Swing screens. Generic CrudPanel&lt;D&gt; is a reusable base class for the three CRUD screens.</li>
               <li><b>Tables</b> - customers (1) &rarr; (many) policies (1) &rarr; (many) claims, linked by foreign keys.</li>
             </ul>
 

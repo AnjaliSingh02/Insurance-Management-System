@@ -105,4 +105,31 @@ public class PolicyDao {
         }
         return map;
     }
+
+    /**
+     * Returns a 2D Object[][] summary matrix grouped by policy type:
+     * [Type, Total Policies, Active Policies, Active Coverage, Active Premium].
+     */
+    public Object[][] summaryMatrix() throws SQLException {
+        String sql = "SELECT policy_type, COUNT(*) AS total_count,"
+                + " SUM(CASE WHEN status='Active' THEN 1 ELSE 0 END) AS active_count,"
+                + " COALESCE(SUM(CASE WHEN status='Active' THEN coverage ELSE 0 END), 0) AS total_coverage,"
+                + " COALESCE(SUM(CASE WHEN status='Active' THEN premium ELSE 0 END), 0) AS total_premium"
+                + " FROM policies GROUP BY policy_type ORDER BY policy_type";
+        List<Object[]> rows = new ArrayList<>();
+        try (Connection con = Database.getConnection();
+             Statement st = con.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rows.add(new Object[]{
+                        rs.getString("policy_type"),
+                        rs.getInt("total_count"),
+                        rs.getInt("active_count"),
+                        rs.getDouble("total_coverage"),
+                        rs.getDouble("total_premium")
+                });
+            }
+        }
+        return rows.toArray(new Object[0][]);
+    }
 }

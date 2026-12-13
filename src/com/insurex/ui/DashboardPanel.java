@@ -2,25 +2,50 @@ package com.insurex.ui;
 
 import com.insurex.dao.PolicyDao;
 import com.insurex.db.Database;
+import com.insurex.service.ActivityLogger;
+import com.insurex.service.BackupService;
 
 import javax.swing.BorderFactory;
+import javax.swing.JButton;
 import javax.swing.JLabel;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTable;
+import javax.swing.SwingWorker;
 import javax.swing.border.EmptyBorder;
+import javax.swing.table.DefaultTableModel;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridLayout;
 import java.awt.RenderingHints;
+import java.io.File;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 
-/** Home screen: summary cards (SQL aggregates) and a policies-by-type bar chart. */
+/**
+ * Home screen: summary cards (SQL aggregates), policies-by-type bar chart,
+ * 2D Object[][] summary matrix report, and binary DB backup via SwingWorker.
+ */
 public class DashboardPanel extends JPanel implements Refreshable {
+
+    private record DashboardSnapshot(
+            double totalCustomers,
+            double activePolicies,
+            double totalCoverage,
+            double yearlyPremium,
+            double pendingClaims,
+            double approvedClaims,
+            Map<String, Integer> chartData,
+            Object[][] matrixData) {
+    }
 
     private final JLabel customers = new JLabel("0");
     private final JLabel activePolicies = new JLabel("0");
@@ -31,6 +56,9 @@ public class DashboardPanel extends JPanel implements Refreshable {
     private final BarChart chart = new BarChart();
     private final PolicyDao policyDao = new PolicyDao();
 
+    private Object[][] latestMatrix = new Object[0][];
+    private volatile SwingWorker<?, ?> lastWorker;
+
     public DashboardPanel() {
         setLayout(new BorderLayout(0, 16));
         setBorder(new EmptyBorder(16, 16, 16, 16));
@@ -39,7 +67,22 @@ public class DashboardPanel extends JPanel implements Refreshable {
         JLabel title = new JLabel("Dashboard");
         title.setFont(Ui.TITLE);
         title.setForeground(Ui.PRIMARY);
-        add(title, BorderLayout.NORTH);
+
+        JButton refreshBtn = Ui.button("Refresh", Ui.ACCENT);
+        JButton matrixBtn = Ui.button("Summary Matrix", new Color(0x8E44AD));
+        JButton backupBtn = Ui.button("Backup DB", new Color(0x16A085));
+
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        actions.setOpaque(false);
+        actions.add(refreshBtn);
+        actions.add(matrixBtn);
+        actions.add(backupBtn);
+
+        JPanel top = new JPanel(new BorderLayout());
+        top.setOpaque(false);
+        top.add(title, BorderLayout.WEST);
+        top.add(actions, BorderLayout.EAST);
+        add(top, BorderLayout.NORTH);
 
         JPanel cards = new JPanel(new GridLayout(2, 3, 16, 16));
         cards.setOpaque(false);
@@ -55,6 +98,10 @@ public class DashboardPanel extends JPanel implements Refreshable {
         center.add(cards, BorderLayout.NORTH);
         center.add(chart, BorderLayout.CENTER);
         add(center, BorderLayout.CENTER);
+
+        refreshBtn.addActionListener(e -> refresh());
+        matrixBtn.addActionListener(e -> showSummaryMatrixDialog());
+        backupBtn.addActionListener(e -> runBackup());
 
         refresh();
     }
@@ -76,19 +123,108 @@ public class DashboardPanel extends JPanel implements Refreshable {
         return p;
     }
 
+    /** Loads dashboard metrics off the EDT using SwingWorker. */
     @Override
     public void refresh() {
-        try {
-            customers.setText(fmt(Database.scalar("SELECT COUNT(*) FROM customers")));
-            activePolicies.setText(fmt(Database.scalar("SELECT COUNT(*) FROM policies WHERE status='Active'")));
-            coverage.setText(fmt(Database.scalar("SELECT COALESCE(SUM(coverage),0) FROM policies WHERE status='Active'")));
-            premium.setText(fmt(Database.scalar("SELECT COALESCE(SUM(premium),0) FROM policies WHERE status='Active'")));
-            pendingClaims.setText(fmt(Database.scalar("SELECT COUNT(*) FROM claims WHERE status='Pending'")));
-            approvedAmount.setText(fmt(Database.scalar("SELECT COALESCE(SUM(amount),0) FROM claims WHERE status='Approved'")));
-            chart.setData(policyDao.countByType());
-        } catch (SQLException ex) {
-            Ui.error(this, "Database error: " + ex.getMessage());
+        SwingWorker<DashboardSnapshot, Void> worker = new SwingWorker<>() {
+            @Override
+            protected DashboardSnapshot doInBackground() throws SQLException {
+                return new DashboardSnapshot(
+                        Database.scalar("SELECT COUNT(*) FROM customers"),
+                        Database.scalar("SELECT COUNT(*) FROM policies WHERE status='Active'"),
+                        Database.scalar("SELECT COALESCE(SUM(coverage),0) FROM policies WHERE status='Active'"),
+                        Database.scalar("SELECT COALESCE(SUM(premium),0) FROM policies WHERE status='Active'"),
+                        Database.scalar("SELECT COUNT(*) FROM claims WHERE status='Pending'"),
+                        Database.scalar("SELECT COALESCE(SUM(amount),0) FROM claims WHERE status='Approved'"),
+                        policyDao.countByType(),
+                        policyDao.summaryMatrix()
+                );
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    DashboardSnapshot s = get();
+                    customers.setText(fmt(s.totalCustomers()));
+                    activePolicies.setText(fmt(s.activePolicies()));
+                    coverage.setText(fmt(s.totalCoverage()));
+                    premium.setText(fmt(s.yearlyPremium()));
+                    pendingClaims.setText(fmt(s.pendingClaims()));
+                    approvedAmount.setText(fmt(s.approvedClaims()));
+                    latestMatrix = s.matrixData();
+                    chart.setData(s.chartData());
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    Ui.error(DashboardPanel.this, "Database error: " + cause.getMessage());
+                }
+            }
+        };
+        lastWorker = worker;
+        worker.execute();
+    }
+
+    /** Displays the 2D Object[][] policy summary matrix inside a styled table dialog. */
+    private void showSummaryMatrixDialog() {
+        String[] cols = {"Policy Type", "Total Policies", "Active Policies", "Active Coverage (INR)", "Active Premium (INR)"};
+        DefaultTableModel tm = new DefaultTableModel(latestMatrix, cols) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        };
+        JTable matrixTable = new JTable(tm);
+        Ui.styleTable(matrixTable);
+        JScrollPane scroll = new JScrollPane(matrixTable);
+        scroll.setPreferredSize(new Dimension(640, 220));
+        JOptionPane.showMessageDialog(this, scroll, "Policy Summary Matrix (2D Array Report)",
+                JOptionPane.PLAIN_MESSAGE);
+    }
+
+    /** Copies data/insurex.mv.db using FileInputStream/FileOutputStream inside a SwingWorker. */
+    private void runBackup() {
+        SwingWorker<Long, Void> worker = new SwingWorker<>() {
+            @Override
+            protected Long doInBackground() throws Exception {
+                File db = new File("data/insurex.mv.db");
+                File backup = new File("data/insurex-backup.mv.db");
+                File meta = new File("data/backup.properties");
+                long bytes = BackupService.backupDatabase(db, backup, meta);
+                ActivityLogger.getInstance().log("DB_BACKUP", bytes + " bytes -> " + backup.getPath());
+                return bytes;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    long bytes = get();
+                    JOptionPane.showMessageDialog(DashboardPanel.this,
+                            String.format("Database backed up successfully (%,d bytes)%nto data/insurex-backup.mv.db", bytes),
+                            "Backup Complete", JOptionPane.INFORMATION_MESSAGE);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } catch (ExecutionException ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    Ui.error(DashboardPanel.this, "Backup failed: " + cause.getMessage());
+                }
+            }
+        };
+        lastWorker = worker;
+        worker.execute();
+    }
+
+    /** Blocks until the latest SwingWorker finishes (used by tests). */
+    public void awaitWorker() throws Exception {
+        SwingWorker<?, ?> w = lastWorker;
+        if (w != null && !w.isDone()) {
+            w.get();
         }
+    }
+
+    /** Exposes latest 2D summary matrix for reporting/tests. */
+    public Object[][] getLatestMatrix() {
+        return latestMatrix;
     }
 
     private static String fmt(double v) {

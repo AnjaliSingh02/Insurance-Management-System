@@ -4,6 +4,7 @@ import com.insurex.dao.CustomerDao;
 import com.insurex.dao.PolicyDao;
 import com.insurex.model.Customer;
 import com.insurex.model.Policy;
+import com.insurex.service.ActivityLogger;
 
 import javax.swing.JComboBox;
 import javax.swing.JTextField;
@@ -11,9 +12,16 @@ import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
-/** Policies screen: full CRUD for the policies table. */
-public class PolicyPanel extends CrudPanel {
+/** Policies screen: full CRUD + CSV Import/Export for the policies table. */
+public class PolicyPanel extends CrudPanel<PolicyPanel.PolicyViewData> {
+
+    public record PolicyViewData(List<Customer> customers, List<Policy> policies) {
+    }
+
+    private static final Set<String> VALID_TYPES = Set.of("Life", "Health", "Vehicle", "Home", "Travel");
+    private static final Set<String> VALID_STATUSES = Set.of("Active", "Expired", "Cancelled");
 
     private final PolicyDao dao = new PolicyDao();
     private final CustomerDao customerDao = new CustomerDao();
@@ -47,20 +55,21 @@ public class PolicyPanel extends CrudPanel {
     }
 
     @Override
-    protected void reloadLookups() throws SQLException {
+    protected PolicyViewData fetchData(String keyword) throws SQLException {
+        return new PolicyViewData(customerDao.findAll(""), dao.findAll(keyword));
+    }
+
+    @Override
+    protected void applyData(PolicyViewData data) {
         Customer previous = (Customer) customer.getSelectedItem();
         customer.removeAllItems();
-        for (Customer c : customerDao.findAll("")) {
+        for (Customer c : data.customers()) {
             customer.addItem(c);
             if (previous != null && previous.id() == c.id()) {
                 customer.setSelectedItem(c);
             }
         }
-    }
-
-    @Override
-    protected void loadRows(String keyword) throws SQLException {
-        rows = dao.findAll(keyword);
+        rows = data.policies();
         model.setRowCount(0);
         for (Policy p : rows) {
             model.addRow(new Object[]{p.id(), p.customerName(), p.type(), p.premium(), p.coverage(),
@@ -87,18 +96,101 @@ public class PolicyPanel extends CrudPanel {
     }
 
     @Override
-    protected void onAdd() throws SQLException {
-        dao.insert(readForm(0));
+    protected DbAction prepareAdd() {
+        Policy p = readForm(0);
+        return () -> {
+            dao.insert(p);
+            ActivityLogger.getInstance().log("POLICY_ADD", p.customerName() + " | " + p.type());
+        };
     }
 
     @Override
-    protected void onUpdate() throws SQLException {
-        dao.update(readForm(rows.get(selectedIndex).id()));
+    protected DbAction prepareUpdate() {
+        Policy p = readForm(rows.get(selectedIndex).id());
+        return () -> {
+            dao.update(p);
+            ActivityLogger.getInstance().log("POLICY_UPDATE", "POL-" + p.id() + " | " + p.status());
+        };
     }
 
     @Override
-    protected void onDelete() throws SQLException {
-        dao.delete(rows.get(selectedIndex).id());
+    protected DbAction prepareDelete() {
+        Policy target = rows.get(selectedIndex);
+        return () -> {
+            dao.delete(target.id());
+            ActivityLogger.getInstance().log("POLICY_DELETE", "POL-" + target.id());
+        };
+    }
+
+    @Override
+    protected String[] csvHeaders() {
+        return new String[]{"ID", "CustomerID", "CustomerName", "Type", "Premium", "Coverage",
+                "StartDate", "EndDate", "Status"};
+    }
+
+    @Override
+    protected String[][] rowsToMatrix() {
+        String[][] matrix = new String[rows.size()][9];
+        for (int i = 0; i < rows.size(); i++) {
+            Policy p = rows.get(i);
+            matrix[i][0] = String.valueOf(p.id());
+            matrix[i][1] = String.valueOf(p.customerId());
+            matrix[i][2] = p.customerName();
+            matrix[i][3] = p.type();
+            matrix[i][4] = String.valueOf(p.premium());
+            matrix[i][5] = String.valueOf(p.coverage());
+            matrix[i][6] = p.startDate().toString();
+            matrix[i][7] = p.endDate().toString();
+            matrix[i][8] = p.status();
+        }
+        return matrix;
+    }
+
+    @Override
+    protected int importCsvRows(List<String[]> parsedRows) throws SQLException {
+        List<Customer> existingCustomers = customerDao.findAll("");
+        int count = 0;
+        for (int i = 0; i < parsedRows.size(); i++) {
+            String[] cols = parsedRows.get(i);
+            if (cols.length < 9) {
+                throw new IllegalArgumentException("Policy CSV row " + (i + 2) + " must have 9 columns.");
+            }
+            int customerId;
+            try {
+                customerId = Integer.parseInt(cols[1].trim());
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("Invalid CustomerID at CSV row " + (i + 2) + ".");
+            }
+            boolean exists = existingCustomers.stream().anyMatch(c -> c.id() == customerId);
+            if (!exists) {
+                throw new IllegalArgumentException("CustomerID " + customerId + " not found (CSV row " + (i + 2) + ").");
+            }
+            String polType = Validator.text(cols[3], "Policy type");
+            if (!VALID_TYPES.contains(polType)) {
+                throw new IllegalArgumentException("Invalid policy type '" + polType + "' at CSV row " + (i + 2) + ".");
+            }
+            String polStatus = Validator.text(cols[8], "Status");
+            if (!VALID_STATUSES.contains(polStatus)) {
+                throw new IllegalArgumentException("Invalid status '" + polStatus + "' at CSV row " + (i + 2) + ".");
+            }
+            LocalDate from = Validator.date(cols[6], "Start date");
+            LocalDate to = Validator.date(cols[7], "End date");
+            if (!to.isAfter(from)) {
+                throw new IllegalArgumentException("End date must be after start date at CSV row " + (i + 2) + ".");
+            }
+            Policy p = new Policy(0, customerId, cols[2], polType,
+                    Validator.positive(cols[4], "Premium"),
+                    Validator.positive(cols[5], "Coverage"),
+                    from, to, polStatus);
+            dao.insert(p);
+            count++;
+        }
+        return count;
+    }
+
+    @Override
+    protected String defaultCsvFileName() {
+        return "policies.csv";
     }
 
     @Override
